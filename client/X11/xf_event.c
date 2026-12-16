@@ -1047,6 +1047,7 @@ static BOOL xf_event_PropertyNotify(xfContext* xfc, const XPropertyEvent* event,
 
 			if (status)
 			{
+				BOOL hidden = FALSE;
 				if (appWindow)
 				{
 					appWindow->maxVert = FALSE;
@@ -1057,6 +1058,10 @@ static BOOL xf_event_PropertyNotify(xfContext* xfc, const XPropertyEvent* event,
 					if ((Atom)WINPR_PACKED_ALIGN_CAST(UINT16**, prop)[i] ==
 					    xfc->NET_WM_STATE_FULLSCREEN)
 						fullscreen = TRUE;
+					if ((Atom)WINPR_PACKED_ALIGN_CAST(UINT16**, prop)[i] ==
+					    Logging_XInternAtom(xfc->log, xfc->display, "_NET_WM_STATE_HIDDEN",
+					                        False))
+						hidden = TRUE;
 					if ((Atom)(WINPR_PACKED_ALIGN_CAST(UINT16**, prop))[i] ==
 					    Logging_XInternAtom(xfc->log, xfc->display, "_NET_WM_STATE_MAXIMIZED_VERT",
 					                        False))
@@ -1075,6 +1080,15 @@ static BOOL xf_event_PropertyNotify(xfContext* xfc, const XPropertyEvent* event,
 				}
 
 				XFree(prop);
+
+				/* EWMH reports a minimized window with the HIDDEN state atom.
+				 * Some WMs (GNOME) do not rely on the ICCCM WM_STATE iconic
+				 * value handled below, so track the minimized state here. */
+				if (appWindow)
+				{
+					appWindow->minimized = hidden;
+					minimized = hidden;
+				}
 
 				if (appWindow && appWindow->rail_fullscreen_normalizing)
 				{
@@ -1165,6 +1179,10 @@ static BOOL xf_event_PropertyNotify(xfContext* xfc, const XPropertyEvent* event,
 				{
 					appWindow->rail_state = WINDOW_SHOW_MINIMIZED;
 					rc = xf_rail_send_client_system_command(xfc, appWindow->windowId, SC_MINIMIZE);
+
+					/* Transient windows are override-redirect and would
+					 * otherwise stay visible as ghost frames. */
+					(void)xf_rail_update_owned_windows(xfc, appWindow, FALSE);
 				}
 			}
 			else
@@ -1173,6 +1191,7 @@ static BOOL xf_event_PropertyNotify(xfContext* xfc, const XPropertyEvent* event,
 				{
 					appWindow->rail_state = WINDOW_SHOW;
 					rc = xf_rail_send_client_system_command(xfc, appWindow->windowId, SC_RESTORE);
+					(void)xf_rail_update_owned_windows(xfc, appWindow, TRUE);
 				}
 			}
 		}

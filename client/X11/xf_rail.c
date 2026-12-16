@@ -348,6 +348,21 @@ BOOL xf_rail_adjust_position(xfContext* xfc, xfAppWindow* appWindow)
 		windowMove.top = clamp(appWindow->y - top);
 		windowMove.right = clamp(appWindow->x + appWindow->width + right);
 		windowMove.bottom = clamp(appWindow->y + appWindow->height + bottom);
+
+		/* Keep the reported rect inside the RDP desktop. A maximized window
+		 * plus its resize margins can exceed it, and the server then ignores
+		 * the resize, leaving the application at its previous size while the
+		 * client window is maximized. */
+		const rdpSettings* settings = xfc->common.context.settings;
+		const UINT32 desktopWidth = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+		const UINT32 desktopHeight = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+		windowMove.left = MAX(windowMove.left, 0);
+		windowMove.top = MAX(windowMove.top, 0);
+		if ((desktopWidth > 0) && (desktopWidth <= INT16_MAX))
+			windowMove.right = MIN(windowMove.right, (INT16)desktopWidth);
+		if ((desktopHeight > 0) && (desktopHeight <= INT16_MAX))
+			windowMove.bottom = MIN(windowMove.bottom, (INT16)desktopHeight);
+
 		const UINT rc = xfc->rail->ClientWindowMove(xfc->rail, &windowMove);
 		return rc == CHANNEL_RC_OK;
 	}
@@ -534,6 +549,214 @@ static void window_state_log_style_int(wLog* log, const WINDOW_STATE_ORDER* wind
 	}
 }
 
+/*
+ * Transient windows (tool windows, dialogs, menus) are override-redirect, so
+ * the window manager does not iconify them together with their owner. When the
+ * owner is minimized or hidden they stay mapped and remain visible as ghost
+ * frames (e.g. the black sizing-frame strips around a RemoteApp window).
+ * Withdraw them with their owner and map them again when it is restored.
+ *
+ * Some servers do not report an owner window id at all. For those, associate
+ * a transient window with the owner when its geometry intersects the owner's
+ * window rectangle, expanded by a small margin for frame strips that sit
+ * just outside the client area.
+ */
+struct xf_rail_owned_arg
+{
+	xfContext* xfc;
+	const xfAppWindow* owner;
+	BOOL visible;
+};
+
+static BOOL xf_rail_window_is_associated(const xfAppWindow* owner, const xfAppWindow* window)
+{
+	WINPR_ASSERT(owner);
+	WINPR_ASSERT(window);
+
+	if (window == owner)
+		return FALSE;
+	if (!window->is_transient)
+		return FALSE;
+	if (window->ownerWindowId != 0)
+		return (UINT64)window->ownerWindowId == owner->windowId;
+
+	const int margin = 32;
+	const int ox1 = owner->x - margin;
+	const int oy1 = owner->y - margin;
+	const int ox2 = owner->x + owner->width + margin;
+	const int oy2 = owner->y + owner->height + margin;
+	const int wx1 = window->x;
+	const int wy1 = window->y;
+	const int wx2 = window->x + window->width;
+	const int wy2 = window->y + window->height;
+
+	if (owner->width <= 0 || owner->height <= 0 || window->width <= 0 || window->height <= 0)
+		return FALSE;
+	return (wx1 < ox2) && (wx2 > ox1) && (wy1 < oy2) && (wy2 > oy1);
+}
+
+static BOOL xf_rail_set_owned_mapped_fn(WINPR_ATTR_UNUSED const void* pvkey, void* value,
+                                        void* pvarg)
+{
+	struct xf_rail_owned_arg* arg = pvarg;
+	xfAppWindow* window = (xfAppWindow*)value;
+
+	WINPR_ASSERT(arg);
+	WINPR_ASSERT(window);
+
+	if (!xf_rail_window_is_associated(arg->owner, window))
+		return TRUE;
+
+	/* Companion shadow windows are never mapped, see xf_rail_classify_shadow(). */
+	if (window->shadow)
+		return TRUE;
+
+	if (arg->visible)
+	{
+		if ((window->rail_state == WINDOW_SHOW) ||
+		    (window->rail_state == WINDOW_SHOW_MAXIMIZED))
+			LogDynAndXMapWindow(arg->xfc->log, arg->xfc->display, window->handle);
+	}
+	else if (window->rail_state != WINDOW_HIDE)
+	{
+		LogDynAndXWithdrawWindow(arg->xfc->log, arg->xfc->display, window->handle,
+		                         arg->xfc->screen_number);
+	}
+	return TRUE;
+}
+
+/* The caller must hold the rail windows lock, see xf_rail_get_window(). */
+BOOL xf_rail_update_owned_windows(xfContext* xfc, const xfAppWindow* owner, BOOL visible)
+{
+	WINPR_ASSERT(xfc);
+	WINPR_ASSERT(owner);
+
+	/* Only main windows own transient windows. Transient windows are also
+	 * created hidden at startup (e.g. full-screen surface windows); letting
+	 * those withdraw their neighbours would leave them unmapped. */
+	if (owner->is_transient)
+		return TRUE;
+	if (!xfc->railWindows)
+		return FALSE;
+
+	struct xf_rail_owned_arg arg = { .xfc = xfc, .owner = owner, .visible = visible };
+	const BOOL rc = HashTable_Foreach(xfc->railWindows, xf_rail_set_owned_mapped_fn, &arg);
+	LogDynAndXFlush(xfc->log, xfc->display);
+	return rc;
+}
+
+/*
+ * Companion shadow windows: the server wraps an application window in
+ * caption-less, layered tool windows that adjoin it from outside. Mapping them
+ * shows translucent black frames, and as override redirect windows the
+ * compositor stacks them above every other window, so they cover whatever is
+ * raised over the application. They are never mapped, see xf_ShowWindow().
+ */
+struct xf_rail_shadow_arg
+{
+	const xfAppWindow* window;
+	BOOL adjoins;
+};
+
+/* A window one dimension thin, the other one not: an edge strip of a frame or
+ * shadow ring, not a menu or dialog. */
+static BOOL xf_rail_is_edge_strip(const xfAppWindow* window)
+{
+	const BOOL thinW = (window->width > 0) && (window->width <= 32);
+	const BOOL thinH = (window->height > 0) && (window->height <= 32);
+	return thinW != thinH;
+}
+
+static BOOL xf_rail_rects_adjoin(const xfAppWindow* window, const xfAppWindow* other)
+{
+	const int tolerance = 16;
+	const int wx1 = window->x;
+	const int wy1 = window->y;
+	const int wx2 = window->x + window->width;
+	const int wy2 = window->y + window->height;
+	const int ox1 = other->x;
+	const int oy1 = other->y;
+	const int ox2 = other->x + other->width;
+	const int oy2 = other->y + other->height;
+
+	if ((wx2 <= wx1) || (wy2 <= wy1) || (ox2 <= ox1) || (oy2 <= oy1))
+		return FALSE;
+
+	/* The window must not overlap the other one ... */
+	if ((wx1 < ox2) && (wx2 > ox1) && (wy1 < oy2) && (wy2 > oy1))
+		return FALSE;
+
+	/* ... but touch it, allowing for scaling rounding between the rects. */
+	return (wx1 < (ox2 + tolerance)) && (wx2 > (ox1 - tolerance)) &&
+	       (wy1 < (oy2 + tolerance)) && (wy2 > (oy1 - tolerance));
+}
+
+static BOOL xf_rail_shadow_owner_fn(WINPR_ATTR_UNUSED const void* pvkey, void* value, void* pvarg)
+{
+	struct xf_rail_shadow_arg* arg = pvarg;
+	const xfAppWindow* other = (const xfAppWindow*)value;
+
+	WINPR_ASSERT(arg);
+	if (!other || (other == arg->window))
+		return TRUE;
+
+	/* Only application windows own shadow windows, popups carry their own. */
+	if (other->is_transient)
+		return TRUE;
+
+	if (xf_rail_rects_adjoin(arg->window, other))
+	{
+		arg->adjoins = TRUE;
+		return FALSE;
+	}
+	return TRUE;
+}
+
+BOOL xf_rail_classify_shadow(xfContext* xfc, xfAppWindow* appWindow)
+{
+	WINPR_ASSERT(xfc);
+	WINPR_ASSERT(appWindow);
+
+	if (appWindow->shadow)
+		return TRUE;
+
+	/* Latch on the first style that identifies a shadow window. */
+	if ((appWindow->dwExStyle & WS_EX_LAYERED) == 0)
+		return FALSE;
+	if ((appWindow->dwExStyle & WS_EX_TOOLWINDOW) == 0)
+		return FALSE;
+	if ((appWindow->dwExStyle & WS_EX_TOPMOST) != 0)
+		return FALSE;
+	if ((appWindow->dwStyle & WS_CAPTION) == WS_CAPTION)
+		return FALSE;
+	if ((appWindow->dwStyle & WS_POPUP) == 0)
+		return FALSE;
+	if (!xfc->railWindows)
+		return FALSE;
+
+	struct xf_rail_shadow_arg arg = { .window = appWindow, .adjoins = FALSE };
+	(void)HashTable_Foreach(xfc->railWindows, xf_rail_shadow_owner_fn, &arg);
+
+	/* The geometry of the application window can lag behind while it is
+	 * resized, so an edge strip is a shadow even if it does not adjoin it. */
+	if (arg.adjoins || xf_rail_is_edge_strip(appWindow))
+	{
+		appWindow->shadow = TRUE;
+		WLog_Print(xfc->log, WLOG_DEBUG,
+		           "suppressing companion shadow window id=0x%08" PRIx64 " %" PRIu32 "x%" PRIu32,
+		           appWindow->windowId, appWindow->width, appWindow->height);
+
+		/* The style may arrive after the show order mapped the window. */
+		if (appWindow->handle && appWindow->is_mapped)
+		{
+			LogDynAndXWithdrawWindow(xfc->log, xfc->display, appWindow->handle,
+			                         xfc->screen_number);
+			appWindow->rail_state = WINDOW_HIDE;
+		}
+	}
+	return appWindow->shadow;
+}
+
 /* RemoteApp Core Protocol Extension */
 WINPR_ATTR_NODISCARD
 static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo,
@@ -588,6 +811,8 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 		if (!appWindow->title)
 			goto fail;
 
+		(void)xf_rail_classify_shadow(xfc, appWindow);
+
 		const BOOL hidden = ((fieldFlags & WINDOW_ORDER_FIELD_SHOW) != 0) &&
 		                    (windowState->showState == WINDOW_HIDE);
 		if (xf_AppWindowInit(xfc, appWindow, hidden))
@@ -641,8 +866,15 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 		const UINT32 newH = windowState->windowHeight;
 		const BOOL degenerate = (newW < 32) || (newH < 32);
 		const BOOL hadSane = (appWindow->windowWidth >= 32) && (appWindow->windowHeight >= 32);
+		/* The animation shrinks the window; a growing size (maximize) or the
+		 * size the X window already has (restore after the WM resized it) is
+		 * the real window size, dropping it leaves the right/bottom of the
+		 * window unpainted. */
+		const BOOL grows = (newW > appWindow->windowWidth) || (newH > appWindow->windowHeight);
+		const BOOL matchesX = (newW == (UINT32)appWindow->width) &&
+		                      (newH == (UINT32)appWindow->height);
 
-		if ((degenerate && hadSane) || burst)
+		if ((degenerate && hadSane) || (burst && !grows && !matchesX))
 		{
 			WLog_Print(xfc->log, WLOG_DEBUG,
 			           "coalescing RAIL window size %" PRIu32 "x%" PRIu32
@@ -779,6 +1011,12 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 	{
 		if (xf_ShowWindow(xfc, appWindow, WINPR_ASSERTING_INT_CAST(UINT8, appWindow->showState)))
 			redraw = TRUE;
+
+		/* Override-redirect transient windows do not follow their owner when
+		 * it is minimized or hidden, withdraw them along with it. */
+		const BOOL visible = (appWindow->showState == WINDOW_SHOW) ||
+		                     (appWindow->showState == WINDOW_SHOW_MAXIMIZED);
+		(void)xf_rail_update_owned_windows(xfc, appWindow, visible);
 	}
 
 	if (fieldFlags & WINDOW_ORDER_FIELD_TITLE)
@@ -803,7 +1041,12 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 		 */
 		if (appWindow->rail_state != WINDOW_SHOW_MINIMIZED)
 		{
-			const BOOL maximized = (appWindow->dwStyle & WS_MAXIMIZE) != 0;
+			/* The style updates of the server can carry the frame bits
+			 * stripped (e.g. while it changes activation), so also use the
+			 * show state: applying the visibility rects of the previous
+			 * window geometry clips a maximized window. */
+			const BOOL maximized = ((appWindow->dwStyle & WS_MAXIMIZE) != 0) ||
+			                       (appWindow->showState == WINDOW_SHOW_MAXIMIZED);
 			/* Leave maximized windows to the WM, which honors the work area. */
 			if (maximized || (appWindow->x == (INT64)appWindow->windowOffsetX &&
 			                  appWindow->y == (INT64)appWindow->windowOffsetY &&
@@ -842,7 +1085,10 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 	}
 
 	if (fieldFlags & (WINDOW_ORDER_STATE_NEW | WINDOW_ORDER_FIELD_STYLE))
+	{
 		xf_SetWindowStyle(xfc, appWindow, appWindow->dwStyle, appWindow->dwExStyle);
+		(void)xf_rail_classify_shadow(xfc, appWindow);
+	}
 
 	/* We should only be using the visibility rects for shaping the window */
 	/*if (fieldFlags & WINDOW_ORDER_FIELD_WND_RECTS)

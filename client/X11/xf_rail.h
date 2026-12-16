@@ -110,6 +110,8 @@ struct xf_app_window
 	/* Surface updates were skipped while the X window was unmapped, the next
 	 * paint has to cover the whole window. */
 	BOOL surfaceStale;
+	/* Server companion shadow window, never mapped, see xf_rail_classify_shadow(). */
+	BOOL shadow;
 	/* Timestamp of the last accepted WINDOW_ORDER_FIELD_WND_SIZE update. */
 	UINT64 lastWndSizeUpdate;
 
@@ -136,6 +138,13 @@ BOOL xf_rail_schedule_workarea(xfContext* xfc);
 WINPR_ATTR_NODISCARD
 BOOL xf_rail_send_activate(xfContext* xfc, Window xwindow, BOOL enabled);
 
+/* Map or withdraw the transient windows associated with owner. The caller
+ * must hold the rail windows lock, see xf_rail_get_window(). */
+BOOL xf_rail_update_owned_windows(xfContext* xfc, const xfAppWindow* owner, BOOL visible);
+
+/* Mark appWindow as a companion shadow window if it is one. The caller must
+ * hold the rail windows lock, see xf_rail_get_window(). */
+BOOL xf_rail_classify_shadow(xfContext* xfc, xfAppWindow* appWindow);
 BOOL xf_rail_adjust_position(xfContext* xfc, xfAppWindow* appWindow);
 
 BOOL xf_rail_end_local_move(xfContext* xfc, xfAppWindow* appWindow);

@@ -1082,7 +1082,8 @@ BOOL xf_AppWindowInit(xfContext* xfc, xfAppWindow* appWindow, BOOL hidden)
 
 	if (xf_ShowWindow(xfc, appWindow, WINDOW_SHOW))
 		redraw = TRUE;
-	LogDynAndXMapWindow(xfc->log, xfc->display, appWindow->handle);
+	if (!appWindow->shadow)
+		LogDynAndXMapWindow(xfc->log, xfc->display, appWindow->handle);
 	/* Move doesn't seem to work until window is mapped. */
 	if (xf_MoveWindow(xfc, appWindow, appWindow->x, appWindow->y, appWindow->width,
 	                  appWindow->height))
@@ -1299,6 +1300,10 @@ BOOL xf_ShowWindow(xfContext* xfc, xfAppWindow* appWindow, BYTE state)
 	BOOL redraw = FALSE;
 	WINPR_ASSERT(xfc);
 	WINPR_ASSERT(appWindow);
+
+	/* Companion shadow windows are never mapped, see xf_rail_classify_shadow(). */
+	if (appWindow->shadow)
+		return FALSE;
 
 	switch (state)
 	{
